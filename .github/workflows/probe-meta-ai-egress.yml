@@ -7,7 +7,7 @@ permissions:
 jobs:
   probe:
     runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
       - name: Set up locked Python, Node and test dependencies
@@ -52,25 +52,21 @@ jobs:
           _probe_egress_trace()
           PROBE_EOF
           python3 -c "import ast;ast.parse(open('hermes_constants.py').read())"
-      - name: Run catalog matrix shard 1 (isolated)
-        continue-on-error: true
-        run: scripts/run_tests.sh --include-integration tests/e2e/core/providers/test_catalog_matrix_1.py 2>&1 | tee /tmp/probe-egress/run1.log
-        env:
-          HERMES_TEST_WORKERS: "3"
-          HERMES_TEST_FILE_TIMEOUT: "900"
-          HERMES_TEST_FILE_RETRIES: "0"
-          OPENROUTER_API_KEY: ""
-          OPENAI_API_KEY: ""
-          NOUS_API_KEY: ""
-      - name: Run all three catalog matrix shards (load)
+      - name: Install Node deps and build the Ink TUI
+        uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile --filter "{./ui-tui}..." --ignore-scripts && pnpm --dir ui-tui run build
+      - name: Full e2e suite (CI load)
         continue-on-error: true
         run: |
-          mv /tmp/probe-egress/gw-trace.log /tmp/probe-egress/gw-trace-run1.log || true
-          scripts/run_tests.sh --include-integration tests/e2e/core/providers/test_catalog_matrix_0.py tests/e2e/core/providers/test_catalog_matrix_1.py tests/e2e/core/providers/test_catalog_matrix_2.py 2>&1 | tee /tmp/probe-egress/run2.log
+          command -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
+          mapfile -t files < <(find tests/e2e -name 'test_*.py' -not -path 'tests/e2e/core/upgrade/*' | sort)
+          scripts/run_tests.sh --include-integration "${files[@]}" 2>&1 | tee /tmp/probe-egress/full.log
         env:
           HERMES_TEST_WORKERS: "3"
           HERMES_TEST_FILE_TIMEOUT: "900"
           HERMES_TEST_FILE_RETRIES: "0"
+          HERMES_E2E_REQUIRE_TUI: "1"
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
