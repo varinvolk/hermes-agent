@@ -1,0 +1,82 @@
+name: probe-meta-ai-egress
+on:
+  push:
+    branches: [probe/meta-ai-egress]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 40
+    steps:
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+      - name: Set up locked Python, Node and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "messaging"]'
+          test-environment: 'true'
+          prune-python-cache: true
+      - name: Install egress probe (temporary, runner only)
+        run: |
+          mkdir -p /tmp/probe-egress
+          cat >> hermes_constants.py <<'PROBE_EOF'
+
+
+
+
+          def _probe_egress_trace():  # TEMP PROBE — never commit
+              import socket, traceback, threading, time as _t, sys as _s
+              _log = "/tmp/probe-egress/gw-trace.log"
+              for name in ("sendall", "send"):
+                  orig = getattr(socket.socket, name)
+                  def w(self, data, *a, _o=orig, _n=name, **k):
+                      try:
+                          b = bytes(data[:200])
+                          if b.startswith(b"CONNECT "):
+                              with open(_log, "a") as f:
+                                  f.write(f"==== t={_t.time():.2f} {b[:50]!r} pid={os.getpid()} home={os.environ.get('HERMES_HOME')} argv={_s.argv[:4]} thread={threading.current_thread().name}\n")
+                                  f.write("".join(traceback.format_stack()[-40:]))
+                                  f.write("CREATED-AT:\n" + "".join(getattr(threading.current_thread(), "_probe_stack", [])))
+                      except Exception:
+                          pass
+                      return _o(self, data, *a, **k)
+                  setattr(socket.socket, name, w)
+              _ostart = threading.Thread.start
+              def _start(self, *a, **k):
+                  self._probe_stack = traceback.format_stack()[-30:] + ["  PARENT-CREATED-AT:\n"] + list(getattr(threading.current_thread(), "_probe_stack", []))[:40]
+                  return _ostart(self, *a, **k)
+              threading.Thread.start = _start
+
+
+          _probe_egress_trace()
+          PROBE_EOF
+          python3 -c "import ast;ast.parse(open('hermes_constants.py').read())"
+      - name: Run catalog matrix shard 1 (isolated)
+        continue-on-error: true
+        run: scripts/run_tests.sh --include-integration tests/e2e/core/providers/test_catalog_matrix_1.py 2>&1 | tee /tmp/probe-egress/run1.log
+        env:
+          HERMES_TEST_WORKERS: "3"
+          HERMES_TEST_FILE_TIMEOUT: "900"
+          HERMES_TEST_FILE_RETRIES: "0"
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+      - name: Run all three catalog matrix shards (load)
+        continue-on-error: true
+        run: |
+          mv /tmp/probe-egress/gw-trace.log /tmp/probe-egress/gw-trace-run1.log || true
+          scripts/run_tests.sh --include-integration tests/e2e/core/providers/test_catalog_matrix_0.py tests/e2e/core/providers/test_catalog_matrix_1.py tests/e2e/core/providers/test_catalog_matrix_2.py 2>&1 | tee /tmp/probe-egress/run2.log
+        env:
+          HERMES_TEST_WORKERS: "3"
+          HERMES_TEST_FILE_TIMEOUT: "900"
+          HERMES_TEST_FILE_RETRIES: "0"
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+      - name: Upload probe logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: probe-egress
+          path: /tmp/probe-egress/
