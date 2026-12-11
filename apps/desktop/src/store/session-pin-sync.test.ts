@@ -6,11 +6,14 @@ const patch = vi.fn<(id: string, pinned: boolean, profile?: null | string) => Pr
   Promise.resolve({ ok: true })
 )
 
+const listPinned = vi.fn<() => Promise<{ sessions: SessionInfo[] }>>(() => Promise.resolve({ sessions: [] }))
+
 vi.mock('@/hermes', () => ({
   // The layout store reaches the profile store, which sets the request profile
   // at import time; this suite only cares about the pin call.
   setApiRequestProfile: () => {},
-  setSessionPinnedRemote: (id: string, pinned: boolean, profile?: null | string) => patch(id, pinned, profile)
+  setSessionPinnedRemote: (id: string, pinned: boolean, profile?: null | string) => patch(id, pinned, profile),
+  listPinnedSessions: () => listPinned()
 }))
 
 import { $pinnedSessionIds } from '@/store/layout'
@@ -21,6 +24,7 @@ import {
   $unconfirmedPinWrites,
   forgetPinSyncState,
   localPinToggleCount,
+  pullFullServerPins,
   resetSessionPinMirror,
   settleRemotePinWrite,
   watchSessionPins
@@ -783,5 +787,70 @@ describe('watchSessionPins remote pull', () => {
     // The active profile's row is authoritative, so the pin is dropped.
     expect($pinnedSessionIds.get()).toEqual([])
     $activeGatewayProfile.set('default')
+  })
+})
+
+describe('pullFullServerPins (#168308)', () => {
+  it('drops a local pin the full server pin list no longer has, without re-PATCHing', async () => {
+    $sessions.set([row('stale')])
+    $pinnedSessionIds.set(['stale'])
+    await flush()
+    patch.mockClear()
+
+    // Another client unpinned it; the row is below every list page, so the
+    // paginated pull never sees it — only the full pin list knows. Our own
+    // write guard has long cooled off (no page ever confirmed it).
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11_000)
+    listPinned.mockResolvedValue({ sessions: [] })
+    await pullFullServerPins()
+    spy.mockRestore()
+
+    expect($pinnedSessionIds.get()).toEqual([])
+    // The drop is a convergence, not a new intent: no pinned=false PATCH.
+    expect(patch).not.toHaveBeenCalled()
+    listPinned.mockResolvedValue({ sessions: [] })
+  })
+
+  it('adopts a server pin absent from the local set without echoing a PATCH', async () => {
+    $sessions.set([row('remote-keep', { pinned: true, profile: 'work' })])
+    await flush()
+    patch.mockClear()
+
+    listPinned.mockResolvedValue({ sessions: [row('remote-keep', { pinned: true, profile: 'work' })] })
+    await pullFullServerPins()
+
+    expect($pinnedSessionIds.get()).toEqual(['remote-keep'])
+    expect(patch).not.toHaveBeenCalled()
+    listPinned.mockResolvedValue({ sessions: [] })
+  })
+
+  it('spares a pin whose own write guard is still inside its cooldown', async () => {
+    $sessions.set([row('fresh')])
+    $pinnedSessionIds.set(['fresh'])
+    await flush() // writePin booked the guard
+
+    listPinned.mockResolvedValue({ sessions: [] })
+    await pullFullServerPins()
+
+    expect($pinnedSessionIds.get()).toEqual(['fresh'])
+    listPinned.mockResolvedValue({ sessions: [] })
+  })
+
+  it('stops polling after a backend 404 and keeps the local set untouched', async () => {
+    $sessions.set([row('held')])
+    $pinnedSessionIds.set(['held'])
+    await flush()
+    patch.mockClear()
+
+    listPinned.mockRejectedValue(new Error('No such API endpoint: /api/sessions/pinned (404)'))
+    await pullFullServerPins()
+
+    expect($pinnedSessionIds.get()).toEqual(['held'])
+
+    listPinned.mockClear()
+    await pullFullServerPins()
+    expect(listPinned).not.toHaveBeenCalled()
+
+    listPinned.mockResolvedValue({ sessions: [] })
   })
 })

@@ -389,6 +389,70 @@ def get_sessions(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+# The sidebar's pin-convergence read: EVERY pinned row of one profile, not a
+# page. Desktop clients reconcile their per-client pin lists against it, so an
+# unpin in one client reaches the others even when the unpinned row sits pages
+# below the list head and would never appear in a paginated pull (#168308).
+@list_router.get("/api/sessions/pinned")
+def get_pinned_sessions(request: Request, profile: Optional[str] = None):
+    """List every pinned session of one profile.
+
+    Same row shape as ``GET /api/sessions`` (compact, lineage-projected), but
+    unpaginated and pinned-only: archived pins included (a pin is an explicit
+    keep), hidden rows excluded. Pins are few; there is no LIMIT to page past.
+    """
+    profile_name = _cron_profile_home(profile)[0] if profile else None
+    try:
+        store = _open_session_db_for_profile(profile, read_only=True)
+        try:
+            home = _session_db_path_for_profile(profile).parent
+            sessions = _session_rows(
+                store,
+                limit=None,
+                compact_rows=True,
+                pinned_only=True,
+                # The convergence read must see EVERY pin: a pinned row hidden
+                # out of the sidebar lists would otherwise look unpinned here,
+                # and clients would drop it only to re-adopt it next pull.
+                include_hidden=True,
+            )
+            for s in sessions:
+                s["profile"] = profile_name or _cron_default_profile()
+                s["is_default_profile"] = s["profile"] == "default"
+                s["pinned"] = bool(s.get("pinned"))
+                s["archived"] = bool(s.get("archived"))
+            # ``storage`` tells an empty page apart from an unreadable store; same
+            # shape as the listing endpoint so clients can share the handling.
+            health = storage_health(profile_scope(home=home))
+            storage = {profile_name or _cron_default_profile(): StorageState.CORRUPT.value} if health.storage_state() is StorageState.CORRUPT else {}
+            return {"sessions": sessions, "total": len(sessions), "storage": storage}
+        finally:
+            store.close()
+    except HTTPException:
+        raise
+    except StoreReplaced as exc:
+        raise corrupt_store_status(_session_db_path_for_profile(profile), exc) from exc
+    except PersistenceError as exc:
+        cause = exc.__cause__ if isinstance(exc.__cause__, sqlite3.Error) else None
+        if is_transient_store_error(exc) or isinstance(cause, sqlite3.OperationalError):
+            _log.exception("GET /api/sessions/pinned failed")
+            transient = is_transient_store_error(exc)
+            raise HTTPException(
+                status_code=503 if transient else 500,
+                detail="Session store is busy (disk I/O or lock). Retry; the pin list was not cleared."
+                if transient else "Internal server error") from exc
+        db_path = _session_db_path_for_profile(profile)
+        if not (isinstance(exc, CorruptStoreError) and (
+                cause is None or not isinstance(exc, SearchIndexCorrupt) or is_malformed_db_error(cause))):
+            _log.exception("GET /api/sessions/pinned failed")
+            raise HTTPException(status_code=500, detail="Internal server error") from exc
+        _log.error("GET /api/sessions/pinned: state.db at %s is corrupt: %s", db_path, exc)
+        raise HTTPException(status_code=503, detail=dict(CORRUPT_STORE_DETAIL)) from exc
+    except Exception:
+        _log.exception("GET /api/sessions/pinned failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+
 def _is_compression_edge(child, parent) -> bool:
     parent_ended_at = parent.ended_at
     started_at = child.started_at

@@ -1315,7 +1315,7 @@ def list_sessions_rich(
     min_message_count: int = 0, project_compression_tips: bool = True,
     order_by_last_active: bool = False, include_archived: bool = False, archived_only: bool = False,
     id_query: str | None = None, search_query: str | None = None, compact_rows: bool = False,
-    include_pinned: bool = False, session_key: str | None = None, include_hidden: bool = False,
+    include_pinned: bool = False, pinned_only: bool = False, session_key: str | None = None, include_hidden: bool = False,
     include_subagents: bool = False, local_created_sources: Sequence[str] | None = None,
     workspace_key: str | None = None, include_preview: bool = True,
 ) -> list[dict[str, Any]]:
@@ -1323,15 +1323,22 @@ def list_sessions_rich(
     by the chain TIP via a recursive CTE (the only path honouring ``id_query`` / ``search_query``);
     ``include_pinned`` back-fills pins the page missed, still obeying the other
     filters except archived: a pin is an explicit keep, so a pinned row stamped
-    archived must still return. ``local_created_sources`` restricts ``source='local'``
+    archived must still return. ``pinned_only`` admits pinned rows exclusively
+    (the pin-convergence read) — archived pins included, hidden excluded unless
+    ``include_hidden``. ``local_created_sources`` restricts ``source='local'``
     rows to those surfaces before LIMIT/OFFSET. ``workspace_key``: the ``hermes -c`` folder rule."""
     holder.flush_for_read()  # rows carry token/cost totals
     where_clauses, params = _session_filter_where(
         exclude_children=not include_children, source=source, sources=sources, session_key=session_key,
         exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
-        archived_only=archived_only, include_archived=include_archived, include_subagents=include_subagents,
+        archived_only=archived_only, include_archived=include_archived if not pinned_only else True,
+        include_subagents=include_subagents,
         local_created_sources=local_created_sources, workspace_key=workspace_key,
     )
+    # A pin is an explicit keep: the convergence read admits a pinned row even
+    # when that row is also archived (same rule as the include_pinned back-fill).
+    if pinned_only:
+        where_clauses.append("s.pinned = 1")
     # The archived-only view is the recovery surface for rows that dropped out of every
     # default list: a session that is archived AND hidden (Bot Mode marks its sessions
     # hidden) must still be reachable there, or nothing but direct DB access can bring

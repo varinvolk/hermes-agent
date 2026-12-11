@@ -519,6 +519,8 @@ class SessionQuery:
     id_query: Optional[str] = None
     search_text: Optional[str] = None
     include_pinned: bool = False
+    #: Only pinned rows (the sidebar's cross-client pin convergence read).
+    pinned_only: bool = False
     session_key: Optional[str] = None
     include_hidden: bool = False
     include_subagents: bool = False

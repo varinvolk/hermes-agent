@@ -24,8 +24,9 @@
 import { atom, batch } from 'nanostores'
 
 import { ambientOwnerConnectionId } from '@/api/client'
-import { setSessionPinnedRemote } from '@/hermes'
+import { listPinnedSessions, setSessionPinnedRemote } from '@/hermes'
 import { onConnectionScopeChange } from '@/lib/connection-scoped'
+import { isMissingRestEndpoint } from '@/lib/gateway-rpc'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
@@ -307,10 +308,10 @@ function writePin(id: string, pinned: boolean, profile?: null | string, connecti
  * (#74570). Remote pins adopted here are marked mirrored before the local set
  * changes, so the re-entrant reconcile doesn't echo them back as a PATCH.
  */
-function pullRemotePins(): void {
+function pullRemotePins(rows?: readonly SessionInfo[]): void {
   const local = new Set($pinnedSessionIds.get())
 
-  for (const row of rowsByPinId(loadedSessionRows()).values()) {
+  for (const row of rowsByPinId(rows ?? loadedSessionRows()).values()) {
     // A backend without the flag has no opinion; never act on `undefined`.
     if (typeof row.pinned !== 'boolean') {
       continue
@@ -365,6 +366,79 @@ function pullRemotePins(): void {
       mirrored.delete(row.id)
       unpinSession(local.has(pinId) ? pinId : row.id)
     }
+  }
+}
+
+// How often the full pin pull re-reads the server's pin list. The paginated
+// pull only sees rows a list page carries, so a chat unpinned in ANOTHER client
+// whose row sits pages below the head never reaches this one's pull — its
+// localStorage pin survives indefinitely. The full pull reads every pinned row
+// of the profile at once (GET /api/sessions/pinned) and closes that gap.
+const FULL_PIN_PULL_INTERVAL_MS = 60_000
+
+// Whether the connected backend serves /api/sessions/pinned. An older backend
+// answers 404; we then stop polling and fall back to the paginated pull only.
+let fullPinPullAvailable = true
+
+/**
+ * Drop locally held pins the server's FULL pin list doesn't have.
+ *
+ * The row pass above only acts on ids that appear in a payload; a stale local
+ * pin whose row is absent from the full pin list is exactly the divergence this
+ * module must converge (unpin made in another client, row below the list head).
+ * Fences still apply: an id our own write is pending on, or whose write guard
+ * is inside its cooldown, is skipped — the full list may predate our PATCH.
+ * A same-id chat in another profile is that chat's pin, not this one's.
+ */
+function dropLocalPinsAbsentFromServer(serverRows: readonly SessionInfo[]): void {
+  const local = new Set($pinnedSessionIds.get())
+  const gateway = normalizeProfileKey($activeGatewayProfile.get())
+
+  for (const id of [...local]) {
+    if (pending.has(id) || isSessionRemovalPending(id)) {
+      continue
+    }
+
+    const guard = unconfirmed.get(id)
+    if (guard) {
+      if (Date.now() - guard.at < WRITE_GUARD_MS) {
+        continue
+      }
+      unconfirmed.delete(id)
+    }
+
+    const row = loadedRowFor(id)
+    if (row && normalizeProfileKey(row.profile) !== gateway) {
+      continue
+    }
+
+    if (!serverRows.some(candidate => sessionMatchesStoredId(candidate, id))) {
+      mirrored.delete(id)
+      unpinSession(id)
+    }
+  }
+}
+
+export async function pullFullServerPins(): Promise<void> {
+  if (!fullPinPullAvailable || !window.hermesDesktop) {
+    return
+  }
+
+  try {
+    const { sessions } = await listPinnedSessions()
+    // The pin set is scoped to one gateway+profile and the fetch rode the
+    // ambient scope, so every row back is owned by the pin scope already;
+    // pullRemotePins' ownedByPinScope check would only double-check the stamp.
+    pullRemotePins(sessions.filter(ownedByPinScope))
+    dropLocalPinsAbsentFromServer(sessions)
+  } catch (err) {
+    if (isMissingRestEndpoint(err)) {
+      // Backend predates the endpoint: it has no full pin list to offer, so
+      // stop polling and let the paginated pull do what it can.
+      fullPinPullAvailable = false
+    }
+    // Anything else (offline gateway, timeout): keep polling; a later tick
+    // retries.
   }
 }
 
@@ -464,6 +538,12 @@ export function watchSessionPins(): void {
   $sessions.listen(reconcile)
   $cronSessions.listen(reconcile)
   $messagingSessions.listen(reconcile)
+  // The paginated pull converges pins only for rows a list page carries; this
+  // poll re-reads the FULL pin list so unpins made in other clients reach this
+  // one even when the row is pages below the head (#168308). The first tick is
+  // one interval after boot: the boot re-assert has settled by then, so the
+  // poll can't race it. Errors keep polling; a 404 retires the poll.
+  setInterval(() => void pullFullServerPins(), FULL_PIN_PULL_INTERVAL_MS)
 }
 
 /**
@@ -481,6 +561,8 @@ export function resetSessionPinMirror(): void {
   mirrored.clear()
   pending.clear()
   unconfirmed.clear()
+  // The new backend may be newer than the one that answered 404.
+  fullPinPullAvailable = true
   publishUnconfirmed()
 }
 

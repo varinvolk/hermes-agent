@@ -164,6 +164,26 @@ export async function listSessions(
   }
 }
 
+// The full server-side pin list for the ambient profile: every pinned row, not
+// a page. The pin-sync pull reconciles against this so an unpin made in another
+// client converges even when the unpinned row sits pages below the list head
+// (#168308). A backend predating the endpoint answers 404 — callers treat that
+// as "the backend has no opinion" and keep the paginated pull.
+export async function listPinnedSessions(): Promise<PaginatedSessions> {
+  const owner = captureListOwner()
+
+  const result = await hermesApi<PaginatedSessions>({
+    ...profileScoped(),
+    path: '/api/sessions/pinned',
+    timeoutMs: SESSION_LIST_REQUEST_TIMEOUT_MS
+  })
+
+  return {
+    ...result,
+    sessions: stampRowsWithOwningConnection(result.sessions, owner, true)
+  }
+}
+
 // Unified, read-only session list aggregated across ALL profiles. Served by the
 // primary backend straight off each profile's state.db — no per-profile backend
 // is spawned. Single-profile users get the same rows as listSessions(), tagged
