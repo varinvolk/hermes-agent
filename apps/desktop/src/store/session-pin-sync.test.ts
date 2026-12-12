@@ -33,7 +33,14 @@ import {
 const row = (id: string, extra: Partial<SessionInfo> = {}): SessionInfo =>
   ({ id, message_count: 1, source: 'cli', started_at: 0, title: id, ...extra }) as SessionInfo
 
-const flush = () => Promise.resolve()
+// Drain every pending microtask, not just one hop: the boot/reset full-pull
+// settle (listPinned -> finally -> reconcile) chains several of them, and the
+// tests below must observe the state AFTER the boot ordering has resolved.
+const flush = async () => {
+  for (let i = 0; i < 8; i++) {
+    await Promise.resolve()
+  }
+}
 
 beforeAll(() => {
   ;(globalThis as { window?: unknown }).window ??= {}
@@ -852,5 +859,72 @@ describe('pullFullServerPins (#168308)', () => {
     expect(listPinned).not.toHaveBeenCalled()
 
     listPinned.mockResolvedValue({ sessions: [] })
+  })
+})
+
+describe('webapp (plain browser, no Electron bridge)', () => {
+  // The webapp's browser bridge or none at all: the full pin pull must not
+  // depend on window.hermesDesktop, and a stale localStorage pin set must
+  // converge to the server's truth instead of re-pinning it at boot.
+  const withBridgeRemoved = async (run: () => Promise<void>) => {
+    const bridge = (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+    delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+
+    try {
+      await run()
+    } finally {
+      ;(window as unknown as { hermesDesktop?: unknown }).hermesDesktop = bridge
+    }
+  }
+
+  it('runs the full pin pull without window.hermesDesktop', async () => {
+    await withBridgeRemoved(async () => {
+      $pinnedSessionIds.set(['web-stale'])
+      await flush()
+      patch.mockClear()
+
+      // Another client unpinned it; the full pin list no longer has it.
+      listPinned.mockResolvedValue({ sessions: [] })
+      await pullFullServerPins()
+
+      expect($pinnedSessionIds.get()).toEqual([])
+      expect(patch).not.toHaveBeenCalled()
+      listPinned.mockResolvedValue({ sessions: [] })
+    })
+  })
+
+  it('converges a stale localStorage pin to the unpinned server at boot, without re-pinning', async () => {
+    await withBridgeRemoved(async () => {
+      // Fresh boot with a stale mirror: the scope's localStorage still holds a
+      // pin the server rows no longer have. No session rows are loaded yet.
+      resetSessionPinMirror()
+      $pinnedSessionIds.set(['boot-stale'])
+      await flush()
+
+      // The boot full-pull won: the pin is dropped locally, and the push pass
+      // (gated until the pull settled) never re-asserted it to the server.
+      expect($pinnedSessionIds.get()).toEqual([])
+      expect(patch).not.toHaveBeenCalled()
+    })
+  })
+
+  it('holds the boot re-assert until the first full pull has converged the local set', async () => {
+    // Desktop host, loaded rows, stale localStorage: before the boot ordering
+    // fix the mirror-empty push pass PATCHed pinned=true before the first pull
+    // could correct it, re-pinning the server for good.
+    $sessions.set([row('boot-stale', { pinned: false })])
+    resetSessionPinMirror()
+    $pinnedSessionIds.set(['boot-stale'])
+    await flush()
+
+    expect($pinnedSessionIds.get()).toEqual([])
+    expect(patch).not.toHaveBeenCalled()
+
+    // Migration of genuinely pre-existing pins still works after the settle.
+    $pinnedSessionIds.set(['kept'])
+    $sessions.set([row('kept', { pinned: false })])
+    await flush()
+
+    expect(patch).toHaveBeenCalledWith('kept', true, undefined)
   })
 })

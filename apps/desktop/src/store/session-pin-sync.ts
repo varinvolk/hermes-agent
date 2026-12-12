@@ -420,7 +420,12 @@ function dropLocalPinsAbsentFromServer(serverRows: readonly SessionInfo[]): void
 }
 
 export async function pullFullServerPins(): Promise<void> {
-  if (!fullPinPullAvailable || !window.hermesDesktop) {
+  // No host gate here: the browser webapp must converge too. listPinnedSessions
+  // rides the same hermesApi transport the paginated pull's rows arrive on
+  // (Electron preload, or the browser bridge the webapp installs), so any host
+  // that can list sessions can read the full pin list; a backend predating the
+  // endpoint retires the poll via the 404 below.
+  if (!fullPinPullAvailable) {
     return
   }
 
@@ -441,6 +446,18 @@ export async function pullFullServerPins(): Promise<void> {
     // retries.
   }
 }
+
+// The first full pin pull must settle before the boot re-assert may push. A
+// stale localStorage set (pins unpinned in ANOTHER client, or left by an older
+// install) would otherwise re-assert itself onto the server during boot — up
+// to a full poll interval BEFORE the pull could correct it — and the re-pin
+// would then look like the server's own truth. Holding the push pass until the
+// pull settles lets the server's answer win first; a pull that fails (offline
+// gateway, backend without the endpoint) settles the flag too, so migration of
+// genuinely pre-existing pins still proceeds. A user toggle made inside that
+// (sub-second, when the gateway answers) window is pushed by the reconcile
+// this settle runs.
+let bootPullSettled = false
 
 // Re-entrancy guard: reconcile() is subscribed to every loaded-session slice
 // and $pinnedSessionIds, and pullRemotePins() mutates $pinnedSessionIds (via
@@ -470,8 +487,20 @@ function reconcile(): void {
 }
 
 function reconcileInner(): void {
-  // Config/session REST is only reachable through the Electron bridge.
+  // Config/session REST rides a desktop bridge's transport (Electron preload,
+  // or the browser bridge the webapp installs); without one there is nothing
+  // to push to or read from.
   if (!window.hermesDesktop) {
+    return
+  }
+
+  // The boot re-assert waits for the first full pin pull (bootPullSettled): the
+  // pull converges the local set against the server BEFORE the mirror-empty
+  // push pass could re-assert a stale localStorage set onto the server. The
+  // paginated pull still runs — pages that land meanwhile adopt the server's
+  // truth for the rows they carry.
+  if (!bootPullSettled) {
+    pullRemotePins()
     return
   }
 
@@ -544,6 +573,14 @@ export function watchSessionPins(): void {
   // one interval after boot: the boot re-assert has settled by then, so the
   // poll can't race it. Errors keep polling; a 404 retires the poll.
   setInterval(() => void pullFullServerPins(), FULL_PIN_PULL_INTERVAL_MS)
+  // Boot ordering: run ONE full pull before the first push pass. The pull
+  // drops/adopts against the server first; only then does the settle's
+  // reconcile re-assert what is left, so a stale localStorage set converges
+  // to the server's truth instead of re-pinning it (browser webapp included).
+  void pullFullServerPins().finally(() => {
+    bootPullSettled = true
+    reconcile()
+  })
 }
 
 /**
@@ -563,7 +600,17 @@ export function resetSessionPinMirror(): void {
   unconfirmed.clear()
   // The new backend may be newer than the one that answered 404.
   fullPinPullAvailable = true
+  // The bookkeeping describes the NEW backend now, so the next reconcile would
+  // re-assert the whole (possibly stale, scope-repainted) local set. Hold that
+  // push until ONE full pull from the new backend has converged the set — the
+  // same boot ordering watchSessionPins uses; a stale set must not re-pin the
+  // new backend before its answer is read.
+  bootPullSettled = false
   publishUnconfirmed()
+  void pullFullServerPins().finally(() => {
+    bootPullSettled = true
+    reconcile()
+  })
 }
 
 /**
