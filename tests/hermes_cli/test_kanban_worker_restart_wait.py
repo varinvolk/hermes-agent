@@ -94,6 +94,8 @@ class _RestartingOwner:
 async def test_a_worker_cut_by_a_restart_wait_waits_outside_it(monkeypatch, tmp_path):
     clock = [0.0]
     monkeypatch.setattr(kanban_worker_client, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    # Shrink the budget so the test measures the wait instead of sleeping through 300 s of it.
+    monkeypatch.setattr(kanban_worker_client, "GATEWAY_RETURN_WAIT_S", 5.0)
 
     async def _sleep(seconds):
         clock[0] += seconds
@@ -102,8 +104,9 @@ async def test_a_worker_cut_by_a_restart_wait_waits_outside_it(monkeypatch, tmp_
     monkeypatch.setattr(gateway_client, "connect_gateway", owner.connect())
 
     # The worker waits for the next owner without reading anything from the restarting one, and an
-    # owner that never comes back still fails it at OWNER_WAIT_S (which ends the turn it held).
-    with pytest.raises(gateway_client.GatewayClientError, match="owner silent"):
+    # owner that never comes back still fails it at the gateway-return budget (which ends the turn
+    # it held) with an "unreachable" verdict, not an "owner silent" one.
+    with pytest.raises(gateway_client.GatewayClientError, match="Gateway still unreachable"):
         await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db"))
     assert owner.receipts_in_wait == 0
     assert owner.dials > 2

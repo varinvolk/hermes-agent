@@ -25,6 +25,11 @@ from typing import Optional
 OWNER_WAIT_S = 180.0
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
+# How long a worker waits for an unreachable gateway to come back before failing the card. The
+# gateway being down is the host's condition, not the card's, so the worker waits it out instead of
+# spending the card's failure budget on a first dial. Separate from OWNER_WAIT_S (which bounds the
+# owner's silence between answers); this bounds the wait for the gateway process to exist at all.
+GATEWAY_RETURN_WAIT_S = 300.0
 
 
 def admission_answer_budget():
@@ -49,7 +54,8 @@ class _Claim:
 
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
-    from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
+    from hermes_cli.gateway_client import (connect_gateway, GatewayClientError, GatewayUnavailableError,
+                                           outside_restart_wait)
     from hermes_cli.gateway_owner_restart import restartable
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
@@ -58,7 +64,13 @@ async def run(params, board_db):
     # owner's in-flight turn, so the next connection resumes whatever the last one reached. The
     # wait is bounded from the owner's last answer: an owner that keeps answering keeps the
     # worker, and one that stays silent for ``OWNER_WAIT_S`` fails the worker honestly.
+    #
+    # A gateway that is not up at all (a restart, an update draining it, a host reboot) is the
+    # host's condition, not the card's, so it gets its own bounded wait instead of spending the
+    # card's failure budget on a first dial: ``GATEWAY_RETURN_WAIT_S`` bounds the wait for the
+    # gateway process to exist, separate from the owner's silence between answers.
     claim = _Claim(answered=time.monotonic())
+    gateway_deadline = time.monotonic() + GATEWAY_RETURN_WAIT_S
     failures = 0
     while True:
         seen = claim.answered
@@ -79,9 +91,17 @@ async def run(params, board_db):
         # A restart also surfaces as a refused or reset dial, a failed handshake, or an answer
         # that never came.
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
-            if not restartable(exc):
+            if isinstance(exc, GatewayUnavailableError):
+                # No dialable ready owner: the gateway is not up (yet). Wait for it to come back
+                # rather than burning the card's failure budget on the host's condition.
+                if time.monotonic() >= gateway_deadline:
+                    status = getattr(getattr(exc, 'response', None), 'status_code', None)
+                    detail = type(exc).__name__ + (f' (HTTP {status})' if status else '')
+                    raise GatewayClientError(
+                        f'Gateway still unreachable after {GATEWAY_RETURN_WAIT_S:.0f}s: {detail}') from exc
+            elif not restartable(exc):
                 raise
-            if claim.silent_for() >= OWNER_WAIT_S:
+            elif claim.silent_for() >= OWNER_WAIT_S:
                 # WebSocket errors can embed remote bodies; only our own messages are quoted.
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
